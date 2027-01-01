@@ -1,7 +1,7 @@
 "use strict";
 // Tradutor de conversa: segura-se um botão, fala-se, solta-se, e sai a tradução em voz alta (Gemini Live Translate).
 const SERVIDOR = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=";
-const TAXA_MIC = 16000, TAXA_VOZ = 24000, BLOCO = 1600, MAX_FALA = 60000, LIMIAR = 200, MAX_MUDO = 9600;
+const TAXA_MIC = 16000, TAXA_VOZ = 24000, BLOCO = 1600, MAX_FALA = 60000, LIMIAR = 200, MAX_MUDO = 6000;
 const $ = (id) => document.getElementById(id);
 const guarda = {
   ler(k, p) { try { return localStorage.getItem("tradutor." + k) ?? p; } catch { return p; } },
@@ -87,6 +87,8 @@ async function prepararSaida() {
   if (vez !== vezDoMic) return;
   modoDeSom(metodo.sessao); await espera(300);
 }
+// Meio segundo mudo antes da voz: o aparelho termina de ligar o alto-falante sem comer a primeira palavra.
+const comFolga = (a) => new Array(TAXA_VOZ / 2).fill(0).concat(a);
 function calar() { aoTerminar = null; caixa.pause(); if (fonteWeb) { fonteWeb.onended = null; fonteWeb.stop(); fonteWeb = null; } }
 function paraWav(a) {
   const d = new DataView(new ArrayBuffer(44 + a.length * 2)), txt = (p, x) => [...x].forEach((c, i) => d.setUint8(p + i, c.charCodeAt(0)));
@@ -122,7 +124,7 @@ function pontoDeCorte(v) {
   return melhor;
 }
 const plim = () => Int16Array.from({ length: 9600 }, (_, i) => 9000 * Math.exp(-(i % 4800) / 1500) * Math.sin(i * 2 * Math.PI * (i < 4800 ? 660 : 880) / TAXA_VOZ));
-// Guarda a voz recebida; silêncio além de 0,4 s não se guarda.
+// Guarda a voz recebida; silêncio além de 0,25 s não se guarda.
 function guardarVoz(s, a) {
   let som = false; const v = [];
   for (const x of a) {
@@ -252,8 +254,9 @@ function andar(s) {
   const falta = s.voz.length - s.tocado, parou = s.recebeuTudo || agora - Math.max(s.tSom, s.tSoltou) > 1200;   // junta a fala toda e toca de uma vez, sem emendas
   if (falta && s.saidaPronta && !s.tocandoAgora && (parou || falta >= 8 * TAXA_VOZ)) {
     const v = s.voz.slice(s.tocado), n = parou ? v.length : pontoDeCorte(v);
+    const trecho = s.tocado ? v.slice(0, n) : comFolga(v.slice(0, n));
     s.tocado += n; s.tocandoAgora = true; fase("Falando...");
-    tocar(v.slice(0, n), () => { s.tocandoAgora = false; }).catch((e) => { if (!s.morta && e.name !== "AbortError") { s.semSom = true; s.tocandoAgora = false; } });
+    tocar(trecho, () => { s.tocandoAgora = false; }).catch((e) => { if (!s.morta && e.name !== "AbortError") { s.semSom = true; s.tocandoAgora = false; } });
   }
   if (!falta && !s.tocandoAgora && !s.recebeuTudo) fase("Traduzindo...");
   if (s.recebeuTudo && !falta && !s.tocandoAgora) {
@@ -319,7 +322,7 @@ $("naoOuvi").onclick = () => {
 $("sairTeste").onclick = () => { calar(); $("teste").hidden = true; inicio(); };
 $("apagar").onclick = () => { guarda.tirar("chave"); chave = ""; inicio("Chave apagada deste celular."); };
 $("ajustes").onclick = () => inicio();
-$("repetir").onclick = async () => { if (!ultima || atual) return; recado(""); try { await tocar(ultima, null); } catch (e) { if (e.name !== "AbortError") recado("O iPhone não deixou o som sair. Feche o Tradutor e abra de novo."); } };
+$("repetir").onclick = async () => { if (!ultima || atual) return; recado(""); try { await tocar(comFolga(ultima), null); } catch (e) { if (e.name !== "AbortError") recado("O iPhone não deixou o som sair. Feche o Tradutor e abra de novo."); } };
 for (const i of [0, 1]) {
   const b = $("fala" + i);
   b.onpointerdown = (e) => { if (e.button || (atual && !atual.solta)) return; e.preventDefault(); b.setPointerCapture(e.pointerId); comecarFala(i); };
