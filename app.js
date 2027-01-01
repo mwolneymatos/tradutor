@@ -1,0 +1,234 @@
+"use strict";
+// Tradutor de conversa: segura-se um botão, fala-se, solta-se, e sai a tradução em voz alta (Gemini Live Translate).
+const SERVIDOR = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=";
+const TAXA_MIC = 16000, TAXA_VOZ = 24000, BLOCO = 1600, MAX_FALA = 60000, LIMIAR = 200, MAX_MUDO = 9600;
+const $ = (id) => document.getElementById(id);
+const guarda = {
+  ler(k, p) { try { return localStorage.getItem("tradutor." + k) ?? p; } catch { return p; } },
+  por(k, v) { try { localStorage.setItem("tradutor." + k, v); return true; } catch { return false; } },
+  tirar(k) { try { localStorage.removeItem("tradutor." + k); } catch { /* sem memória no navegador */ } },
+};
+
+let chave = guarda.ler("chave", "");
+let ctx = null, moduloPronto = null, atual = null, tocando = [], ultima = null;
+const lingua = [guarda.ler("lingua0", "pt-BR"), guarda.ler("lingua1", "en")].map((c, i) => { const k = LINGUAS.findIndex((l) => l[0] === c); return k < 0 ? i : k; });
+if (lingua[0] === lingua[1]) { lingua[0] = 0; lingua[1] = 1; }
+
+// ---------- Contas de som ----------
+function paraBase64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(s);
+}
+function deBase64(t) {
+  const s = atob(t.replace(/-/g, "+").replace(/_/g, "/")), b = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+  return new Int16Array(b.buffer, 0, b.length >> 1);
+}
+// Passa o som do microfone (44,1 ou 48 mil amostras por segundo) para 16 mil, pela média de cada trecho.
+class Redutor {
+  constructor(taxa) { this.passo = taxa / TAXA_MIC; this.soma = 0; this.n = 0; this.pos = 0; }
+  passar(e, sai) {
+    for (const x of e) {
+      this.soma += x; this.n++; this.pos++;
+      if (this.pos >= this.passo) {
+        this.pos -= this.passo;
+        const v = Math.max(-1, Math.min(1, this.soma / this.n));
+        sai(Math.round(v * 32767)); this.soma = 0; this.n = 0;
+      }
+    }
+  }
+}
+
+// ---------- Tela ----------
+function fase(t) { $("fase").textContent = t; }
+function recado(t) { $("recado").textContent = t; if (t) fase(""); }
+function botao(lado, classe) { for (const i of [0, 1]) $("fala" + i).className = "fala" + (i === lado && classe ? " " + classe : ""); document.body.classList.toggle("ouvindo", classe === "viva"); }
+function desenharLinguas() {
+  for (const i of [0, 1]) {
+    const l = LINGUAS[lingua[i]], b = $("fala" + i);
+    b.children[0].textContent = l[2]; b.children[1].textContent = l[3]; b.lang = l[0];
+    $("lingua" + i).replaceChildren(...LINGUAS.map((x, k) => { const o = new Option(x[1], k, false, k === lingua[i]); o.disabled = k === lingua[1 - i]; return o; }));
+  }
+}
+function escrever(s) {
+  $("original").textContent = s.original; $("original").lang = s.de; $("traducao").textContent = s.traducao; $("traducao").lang = s.para;
+  $("textos").scrollTop = $("textos").scrollHeight;
+}
+function inicio(erro = "") {
+  encerrar(atual); calar();
+  $("conversa").hidden = true; $("inicio").hidden = false;
+  $("pedeChave").hidden = !!chave; $("apagar").hidden = !chave; $("erroInicio").textContent = erro;
+}
+
+// ---------- Som ----------
+function modoDeSom(tipo) { try { if (navigator.audioSession) navigator.audioSession.type = tipo; } catch { /* navegador sem esse ajuste */ } }
+function calar() { for (const f of tocando) { f.onended = null; try { f.stop(); } catch { /* já parou */ } } tocando = []; }
+function tocarTrecho(s, dados) {
+  const b = ctx.createBuffer(1, dados.length, TAXA_VOZ), c = b.getChannelData(0);
+  for (let i = 0; i < dados.length; i++) c[i] = dados[i] / 32768;
+  const f = ctx.createBufferSource();
+  f.buffer = b; f.connect(ctx.destination);
+  s.hora = Math.max(s.hora, ctx.currentTime + 0.05);
+  f.start(s.hora); s.hora += b.duration;
+  tocando.push(f); f.onended = () => { tocando = tocando.filter((x) => x !== f); };
+}
+// Guarda a voz recebida; silêncio além de 0,4 s não se guarda.
+function guardarVoz(s, a) {
+  let som = false; const v = [];
+  for (const x of a) {
+    if (x > LIMIAR || x < -LIMIAR) { s.mudo = 0; som = true; } else if (++s.mudo > MAX_MUDO) continue;
+    v.push(x);
+  }
+  for (const x of v) s.voz.push(x);
+  if (som) { s.houveSom = true; s.tSom = performance.now(); s.avisouFim = false; }
+}
+
+// ---------- Uma fala: microfone, serviço e tradução ----------
+function soltarMicrofone(s) {
+  s.fluxo?.getTracks().forEach((t) => t.stop());
+  s.fonte?.disconnect(); s.no?.disconnect();
+  if (s.no) s.no.port.onmessage = null;
+  s.fluxo = s.fonte = s.no = null;
+}
+function encerrar(s) {
+  if (!s || s.morta) return;
+  s.morta = true; clearInterval(s.relogio); soltarMicrofone(s);
+  if (s.ws) { s.ws.onmessage = s.ws.onclose = s.ws.onerror = null; try { s.ws.close(1000); } catch { /* já fechada */ } }
+  if (atual === s) atual = null;
+  botao(-1);
+}
+function falhar(s, t) { encerrar(s); recado(t); }
+
+async function comecarFala(lado) {
+  encerrar(atual); calar(); recado(""); $("repetir").hidden = true;
+  const s = atual = { lado, de: LINGUAS[lingua[lado]][0], para: LINGUAS[lingua[1 - lado]][0], original: "", traducao: "", fala: [], enviado: 0,
+    voz: [], tocado: 0, mudo: 0, hora: 0, tSom: 0, houveSom: false, solta: false, aceito: false, fimEnviado: false, recebeuTudo: false, avisouFim: false, morta: false };
+  escrever(s); botao(lado, "abrindo"); fase("Espere...");
+  if (!navigator.onLine) return falhar(s, "Sem internet. Confira o Wi-Fi ou os dados do celular.");
+  try {
+    modoDeSom("play-and-record");
+    const fluxo = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    if (s.morta) { fluxo.getTracks().forEach((t) => t.stop()); return; }
+    s.fluxo = fluxo;
+    if (ctx.state !== "running") await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 1000))]);
+    await moduloPronto;
+    if (s.morta) return;
+    s.fonte = ctx.createMediaStreamSource(fluxo); s.no = new AudioWorkletNode(ctx, "gravador", { numberOfOutputs: 0 });
+    const redutor = new Redutor(ctx.sampleRate);
+    s.no.port.onmessage = (e) => {
+      let pico = 0;
+      redutor.passar(e.data, (x) => { s.fala.push(x); pico = Math.max(pico, Math.abs(x)); });
+      s.pico = Math.max((s.pico || 0) * 0.92, pico);
+      $("forca").firstElementChild.style.transform = `scaleX(${Math.min(1, s.pico / 16000)})`;
+    };
+    s.fonte.connect(s.no);
+  } catch (e) {
+    if (s.morta) return;
+    return falhar(s, e.name === "NotAllowedError" ? "O microfone está bloqueado. Libere-o nos Ajustes do iPhone, em Safari, Microfone." : "Não consegui abrir o microfone. Feche outro aplicativo que o esteja usando e tente de novo.");
+  }
+  s.tFala = performance.now();
+  botao(lado, "viva"); fase("Fale agora");
+  ligar(s);
+  s.relogio = setInterval(() => andar(s), 50);
+}
+
+function ligar(s) {
+  s.tLigou = performance.now();
+  const ws = s.ws = new WebSocket(SERVIDOR + encodeURIComponent(chave));
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => ws.send(JSON.stringify({ setup: {
+    model: "models/gemini-4-live-translate", inputAudioTranscription: {}, outputAudioTranscription: {},
+    generationConfig: { responseModalities: ["AUDIO"],
+      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } },
+      translationConfig: { targetLanguageCode: s.para, echoTargetLanguage: true } } } }));
+  ws.onmessage = (e) => { if (!s.morta) receber(s, typeof e.data === "string" ? e.data : new TextDecoder().decode(e.data)); };
+  ws.onclose = (e) => {
+    if (s.morta) return;
+    if (s.houveSom) { s.recebeuTudo = true; return; }
+    const r = e.reason || "";
+    if (/api key|API_KEY|permission/i.test(r)) falhar(s, "O Google recusou a chave. Em Ajustes, apague-a e digite outra.");
+    else if (/quota|exhausted|limit/i.test(r)) falhar(s, "O limite grátis acabou por enquanto. Tente mais tarde.");
+    else falhar(s, s.aceito ? "A ligação caiu antes da tradução. Tente de novo." : "O Google não respondeu. Confira a internet e tente de novo.");
+  };
+}
+
+function receber(s, texto) {
+  let m; try { m = JSON.parse(texto); } catch { return; }
+  if (m.setupComplete) s.aceito = true;
+  const c = m.serverContent; if (!c) return;
+  s.original += c.inputTranscription?.text ?? ""; s.traducao += c.outputTranscription?.text ?? "";
+  for (const p of c.modelTurn?.parts ?? []) if (p.inlineData?.data) guardarVoz(s, deBase64(p.inlineData.data));
+  if ((c.turnComplete || c.generationComplete) && s.fimEnviado) s.avisouFim = true;
+  escrever(s);
+}
+
+function soltarFala() {
+  const s = atual;
+  if (!s || s.solta) return;
+  if (!s.tFala || performance.now() - s.tFala < 400) return falhar(s, "Segure o botão, espere ficar vermelho, fale e solte no fim.");
+  s.solta = true;
+  setTimeout(() => {                       // aproveita o fim da última palavra
+    if (s.morta) return;
+    soltarMicrofone(s); modoDeSom("playback"); ctx.resume();
+    s.falaAcabou = true; botao(-1); fase("Traduzindo...");
+  }, 200);
+}
+
+function andar(s) {
+  if (s.morta) return;
+  const agora = performance.now();
+  if (!s.solta && agora - s.tFala > MAX_FALA) soltarFala();
+  if (!s.aceito) { if (agora - s.tLigou > 12000 && s.falaAcabou) falhar(s, "O Google não respondeu. Confira a internet e tente de novo."); return; }
+  if (!s.recebeuTudo && s.ws.readyState === WebSocket.OPEN) {
+    while (s.fala.length - s.enviado >= BLOCO || (s.falaAcabou && s.fala.length > s.enviado)) {
+      const b = Int16Array.from(s.fala.slice(s.enviado, s.enviado + BLOCO)); s.enviado += b.length;
+      s.ws.send(JSON.stringify({ realtimeInput: { audio: { data: paraBase64(new Uint8Array(b.buffer)), mimeType: "audio/pcm;rate=16000" } } }));
+    }
+    if (s.falaAcabou && !s.fimEnviado) { s.ws.send('{"realtimeInput":{"audioStreamEnd":true}}'); s.fimEnviado = true; s.tFim = agora; }
+  }
+  if (s.fimEnviado && !s.recebeuTudo) {
+    const espera = s.houveSom ? (s.avisouFim ? 800 : 3000) : 12000;
+    if (agora - Math.max(s.tFim, s.tSom) > espera || agora - s.tFim > 90000) {
+      if (!s.houveSom) return falhar(s, "Não ouvi nenhuma fala. Fale mais perto do celular e tente de novo.");
+      s.recebeuTudo = true;
+    }
+  }
+  if (!s.falaAcabou) return;
+  const falta = s.voz.length - s.tocado;   // a voz só toca depois de solto o botão
+  if (falta && (s.recebeuTudo || falta >= (s.tocado ? 2400 : 7200))) { tocarTrecho(s, s.voz.slice(s.tocado)); s.tocado = s.voz.length; fase("Falando..."); }
+  if (s.recebeuTudo && s.tocado === s.voz.length && ctx.currentTime >= s.hora) { ultima = s.voz; encerrar(s); fase(""); $("repetir").hidden = false; }
+}
+
+// ---------- Ligações da tela ----------
+$("comecar").onclick = async () => {
+  const nova = $("chave").value.trim();
+  if (!chave && !nova) { $("erroInicio").textContent = "Cole a chave do Google para começar."; return; }
+  if (!chave) { chave = nova; $("chave").value = ""; guarda.por("chave", chave); }
+  $("erroInicio").textContent = "";
+  try {
+    if (!ctx) { ctx = new (window.AudioContext || window.webkitAudioContext)(); moduloPronto = ctx.audioWorklet.addModule("gravador.js"); }
+    ctx.resume();
+    modoDeSom("play-and-record");
+    (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop());  // pede a licença já aqui
+    await moduloPronto;
+  } catch (e) {
+    inicio(e.name === "NotAllowedError" ? "Sem o microfone, não há tradução. Toque em Começar e permita o uso." : "Este navegador não abriu o microfone. No iPhone, use o Safari.");
+    return;
+  }
+  modoDeSom("playback");
+  $("inicio").hidden = true; $("conversa").hidden = false; recado("");
+  if (!$("traducao").textContent) fase("Segure, fale e solte");
+};
+$("apagar").onclick = () => { guarda.tirar("chave"); chave = ""; inicio("Chave apagada deste celular."); };
+$("ajustes").onclick = () => inicio();
+$("repetir").onclick = async () => { if (!ultima || atual) return; await ctx.resume(); calar(); tocarTrecho({ hora: 0 }, ultima); };
+for (const i of [0, 1]) {
+  const b = $("fala" + i);
+  b.onpointerdown = (e) => { if (e.button || (atual && !atual.solta)) return; e.preventDefault(); b.setPointerCapture(e.pointerId); comecarFala(i); };
+  b.onpointerup = b.onpointercancel = () => { if (atual?.lado === i) soltarFala(); };
+  b.oncontextmenu = (e) => e.preventDefault();
+  $("lingua" + i).onchange = (e) => { encerrar(atual); calar(); ultima = null; lingua[i] = +e.target.value; guarda.por("lingua" + i, LINGUAS[lingua[i]][0]); desenharLinguas(); escrever({ original: "", traducao: "" }); $("repetir").hidden = true; recado(""); fase("Segure, fale e solte"); };
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) { encerrar(atual); calar(); fase(""); } });
+desenharLinguas(); inicio();
