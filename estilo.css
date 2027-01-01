@@ -22,3 +22,5 @@ select{width:100%;min-height:44px;border:0;border-radius:12px;background:#2f3a44
 .fala{min-height:clamp(120px,24dvh,190px);width:100%;border:0;border-radius:22px;color:#fff;padding:10px;display:flex;flex-direction:column;justify-content:center;gap:6px;text-align:center;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
 .fala b{font-size:24px;line-height:1.15;overflow-wrap:anywhere}.fala *{pointer-events:none}
 #fala0{background:#1f6feb}#fala1{background:#157a4c}.fala.abrindo{background:#6b5310!important}.fala.viva{background:#c93a3a!important}
+.segundo{min-height:52px;border:0;border-radius:14px;background:#2f3a44;font-weight:600}
+#passo{font-size:22px;font-weight:600;min-height:3.2em}#respostas{display:grid;gap:12px}#notas{white-space:pre-line}

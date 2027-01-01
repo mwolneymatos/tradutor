@@ -12,7 +12,17 @@ const guarda = {
 let chave = guarda.ler("chave", "");
 let ctx = null, moduloPronto = null, atual = null, ultima = null;
 const caixa = new Audio();   // canal de música e vídeo: no iPhone, não se cala com a chave de silêncio
-let aoTerminar = null;
+let aoTerminar = null, fonteWeb = null;
+// Formas de devolver o som depois do microfone. O teste de som da primeira tela guarda a que funcionar no aparelho.
+// eco: filtro de eco do microfone; sessao: modo de som na hora de falar; dorme: desliga o leitor do microfone; web: toca por Web Audio.
+const METODOS = [
+  { eco: false, sessao: "playback", dorme: true },
+  { eco: true, sessao: "playback", dorme: true },
+  { eco: false, sessao: "auto", dorme: true },
+  { eco: false, sessao: "play-and-record", dorme: false },
+  { eco: false, sessao: "playback", dorme: false, web: true },
+];
+let metodo = METODOS[+guarda.ler("metodo", 0)] ?? METODOS[0];
 const lingua = [guarda.ler("lingua0", "pt-BR"), guarda.ler("lingua1", "en")].map((c, i) => { const k = LINGUAS.findIndex((l) => l[0] === c); return k < 0 ? i : k; });
 if (lingua[0] === lingua[1]) { lingua[0] = 0; lingua[1] = 1; }
 
@@ -66,7 +76,18 @@ function inicio(erro = "") {
 
 // ---------- Som ----------
 function modoDeSom(tipo) { try { if (navigator.audioSession) navigator.audioSession.type = tipo; } catch { /* navegador sem esse ajuste */ } }
-function calar() { aoTerminar = null; caixa.pause(); }
+const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+let vezDoMic = 0;   // se o microfone voltar a ser usado, a troca de saída em andamento desiste
+function ouvir() { vezDoMic++; modoDeSom(metodo.sessao === "auto" ? "auto" : "play-and-record"); return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: metodo.eco, noiseSuppression: metodo.eco, autoGainControl: true } }); }
+const acordar = () => ctx.state === "running" ? null : Promise.race([ctx.resume(), espera(1000)]);
+// Depois de parado o microfone: muda o modo de som e dá tempo ao aparelho de trocar a saída.
+async function prepararSaida() {
+  const vez = vezDoMic;
+  if (metodo.dorme) await Promise.race([ctx.suspend(), espera(500)]);
+  if (vez !== vezDoMic) return;
+  modoDeSom(metodo.sessao); await espera(300);
+}
+function calar() { aoTerminar = null; caixa.pause(); if (fonteWeb) { fonteWeb.onended = null; fonteWeb.stop(); fonteWeb = null; } }
 function paraWav(a) {
   const d = new DataView(new ArrayBuffer(44 + a.length * 2)), txt = (p, x) => [...x].forEach((c, i) => d.setUint8(p + i, c.charCodeAt(0)));
   txt(0, "RIFF"); d.setUint32(4, 36 + a.length * 2, true); txt(8, "WAVEfmt "); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true);
@@ -75,7 +96,15 @@ function paraWav(a) {
   return new Blob([d], { type: "audio/wav" });
 }
 // Toca um trecho; "fim" é chamado quando ele acaba. A promessa falha se o navegador recusar o som.
-function tocar(a, fim) {
+async function tocar(a, fim) {
+  if (!metodo.web) return tocarNaCaixa(a, fim);
+  calar(); await acordar();
+  const b = ctx.createBuffer(1, a.length, TAXA_VOZ), c = b.getChannelData(0);
+  for (let i = 0; i < a.length; i++) c[i] = a[i] / 32768;
+  const f = fonteWeb = ctx.createBufferSource(); f.buffer = b; f.connect(ctx.destination);
+  f.onended = () => { fonteWeb = null; fim?.(); }; f.start();
+}
+function tocarNaCaixa(a, fim) {
   calar();
   if (caixa.src) URL.revokeObjectURL(caixa.src);
   caixa.src = URL.createObjectURL(paraWav(a)); aoTerminar = fim;
@@ -127,11 +156,10 @@ async function comecarFala(lado) {
   escrever(s); botao(lado, "abrindo"); fase("Espere...");
   if (!navigator.onLine) return falhar(s, "Sem internet. Confira o Wi-Fi ou os dados do celular.");
   try {
-    modoDeSom("play-and-record");
-    const fluxo = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    const fluxo = await ouvir();
     if (s.morta) { fluxo.getTracks().forEach((t) => t.stop()); return; }
     s.fluxo = fluxo;
-    if (ctx.state !== "running") await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 1000))]);
+    await acordar();
     await moduloPronto;
     if (s.morta) return;
     s.fonte = ctx.createMediaStreamSource(fluxo); s.no = new AudioWorkletNode(ctx, "gravador", { numberOfOutputs: 0 });
@@ -190,7 +218,7 @@ function soltarFala() {
   s.solta = true;
   setTimeout(() => {                       // aproveita o fim da última palavra
     if (s.morta) return;
-    soltarMicrofone(s); modoDeSom("playback");
+    soltarMicrofone(s); prepararSaida().then(() => { s.saidaPronta = true; });
     s.falaAcabou = true; s.tSoltou = performance.now(); botao(-1); fase("Traduzindo...");
   }, 200);
 }
@@ -214,15 +242,15 @@ function andar(s) {
     if (s.falaAcabou && !s.fimEnviado && (calado > 2500 || agora - s.tSilencio > 60000)) { s.ws.send('{"realtimeInput":{"audioStreamEnd":true}}'); s.fimEnviado = true; s.tFim = agora; }
   }
   if (s.fimEnviado && !s.recebeuTudo) {
-    const espera = s.houveSom ? 2500 : 10000;
-    if (agora - Math.max(s.tFim, s.tSom, s.tTexto ?? 0) > espera || agora - s.tFim > 90000) {
+    const limite = s.houveSom ? 2500 : 10000;
+    if (agora - Math.max(s.tFim, s.tSom, s.tTexto ?? 0) > limite || agora - s.tFim > 90000) {
       if (!s.houveSom) return falhar(s, "Não ouvi nenhuma fala. Fale mais perto do celular e tente de novo.");
       s.recebeuTudo = true;
     }
   }
   if (!s.falaAcabou) return;
   const falta = s.voz.length - s.tocado, parou = s.recebeuTudo || agora - s.tSom > 600;   // a voz só toca depois de solto o botão
-  if (falta && !s.tocandoAgora && (parou || falta >= (s.tocado ? 12000 : 28800))) {
+  if (falta && s.saidaPronta && !s.tocandoAgora && (parou || falta >= (s.tocado ? 12000 : 28800))) {
     const v = s.voz.slice(s.tocado), n = parou ? v.length : pontoDeCorte(v);
     s.tocado += n; s.tocandoAgora = true; fase("Falando...");
     tocar(v.slice(0, n), () => { s.tocandoAgora = false; }).catch((e) => { if (!s.morta && e.name !== "AbortError") { s.semSom = true; s.tocandoAgora = false; } });
@@ -235,29 +263,63 @@ function andar(s) {
 }
 
 // ---------- Ligações da tela ----------
-$("comecar").onclick = async () => {
+// Abre o som e o microfone dentro do toque, como o iPhone exige. Devolve se deu certo.
+async function abrirSom() {
   const nova = $("chave").value.trim();
-  if (!chave && !nova) { $("erroInicio").textContent = "Cole a chave do Google para começar."; return; }
+  if (!chave && !nova) { $("erroInicio").textContent = "Cole a chave do Google para começar."; return false; }
   if (!chave) { chave = nova; $("chave").value = ""; guarda.por("chave", chave); }
   $("erroInicio").textContent = "";
   try {
     if (!ctx) { ctx = new (window.AudioContext || window.webkitAudioContext)(); moduloPronto = ctx.audioWorklet.addModule("gravador.js"); }
     ctx.resume(); modoDeSom("playback");
-    await Promise.race([new Promise((r) => tocar(plim(), r).catch(r)), new Promise((r) => setTimeout(r, 1500))]);  // libera o som e mostra que ele sai
-    modoDeSom("play-and-record");
-    (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop());  // pede a licença já aqui
-    await moduloPronto;
+    await Promise.race([new Promise((r) => tocarNaCaixa(plim(), r).catch(r)), espera(1500)]);  // libera o som e mostra que ele sai
+    (await ouvir()).getTracks().forEach((t) => t.stop());  // pede a licença já aqui
+    await moduloPronto; await prepararSaida();
+    return true;
   } catch (e) {
     inicio(e.name === "NotAllowedError" ? "Sem o microfone, não há tradução. Toque em Começar e permita o uso." : "Este navegador não abriu o microfone. No iPhone, use o Safari.");
-    return;
+    return false;
   }
-  modoDeSom("playback");
+}
+$("comecar").onclick = async () => {
+  if (!await abrirSom()) return;
   $("inicio").hidden = true; $("conversa").hidden = false; recado("");
   if (!$("traducao").textContent) fase("Segure, fale e solte");
 };
+
+// ---------- Teste de som ----------
+let nTeste = 0, notas = [];
+const bipes = () => Int16Array.from({ length: 48000 }, (_, i) => (i % 16000 < 9600 ? 14000 : 0) * Math.sin(i * 2 * Math.PI * 700 / TAXA_VOZ));
+async function rodarTeste() {
+  metodo = METODOS[nTeste]; $("respostas").hidden = true;
+  $("passo").textContent = `Forma ${nTeste + 1} de ${METODOS.length}: usando o microfone...`;
+  let r = "tocou";
+  try {
+    const fluxo = await ouvir(); await acordar();
+    const fonte = ctx.createMediaStreamSource(fluxo), no = new AudioWorkletNode(ctx, "gravador", { numberOfOutputs: 0 });
+    fonte.connect(no); await espera(2000);
+    fluxo.getTracks().forEach((t) => t.stop()); fonte.disconnect(); no.disconnect();
+    await prepararSaida(); await espera(700);
+    $("passo").textContent = `Forma ${nTeste + 1} de ${METODOS.length}: tocando três bipes...`;
+    await Promise.race([new Promise((ok, no) => tocar(bipes(), ok).catch(no)), espera(4000).then(() => { r = "não terminou"; })]);
+  } catch (e) { r = e.name; }
+  notas.push(`${nTeste + 1}: ${r}, ${navigator.audioSession?.type ?? "sem modo"}, ${ctx.state}, ${ctx.sampleRate}`);
+  $("passo").textContent = `Forma ${nTeste + 1} de ${METODOS.length}: você ouviu três bipes?`; $("respostas").hidden = false;
+}
+$("testar").onclick = async () => {
+  if (!await abrirSom()) return;
+  $("inicio").hidden = true; $("teste").hidden = false; $("notas").textContent = ""; nTeste = 0; notas = []; rodarTeste();
+};
+$("ouvi").onclick = () => { guarda.por("metodo", nTeste); $("teste").hidden = true; $("conversa").hidden = false; recado(""); fase("Som acertado. Segure e fale"); };
+$("naoOuvi").onclick = () => {
+  if (++nTeste < METODOS.length) return rodarTeste();
+  metodo = METODOS[0]; guarda.tirar("metodo"); $("respostas").hidden = true;
+  $("passo").textContent = "Nenhuma forma funcionou. Tire uma foto desta tela e mande para a Eva."; $("notas").textContent = notas.join("\n");
+};
+$("sairTeste").onclick = () => { calar(); $("teste").hidden = true; inicio(); };
 $("apagar").onclick = () => { guarda.tirar("chave"); chave = ""; inicio("Chave apagada deste celular."); };
 $("ajustes").onclick = () => inicio();
-$("repetir").onclick = async () => { if (!ultima || atual) return; recado(""); modoDeSom("playback"); try { await tocar(ultima, null); } catch (e) { if (e.name !== "AbortError") recado("O iPhone não deixou o som sair. Feche o Tradutor e abra de novo."); } };
+$("repetir").onclick = async () => { if (!ultima || atual) return; recado(""); try { await tocar(ultima, null); } catch (e) { if (e.name !== "AbortError") recado("O iPhone não deixou o som sair. Feche o Tradutor e abra de novo."); } };
 for (const i of [0, 1]) {
   const b = $("fala" + i);
   b.onpointerdown = (e) => { if (e.button || (atual && !atual.solta)) return; e.preventDefault(); b.setPointerCapture(e.pointerId); comecarFala(i); };

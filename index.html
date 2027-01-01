@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black"><meta name="apple-mobile-web-app-title" content="Tradutor">
 <meta name="theme-color" content="#101418"><title>Tradutor</title>
 <link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icone-180.png"><link rel="icon" href="icone-180.png">
-<link rel="stylesheet" href="estilo.css?v=2"></head>
+<link rel="stylesheet" href="estilo.css?v=3"></head>
 <body>
 <section id="inicio" class="folha">
   <h1>Tradutor</h1>
@@ -17,9 +17,18 @@
     <p class="peq">Crie a chave, sem custo, em <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a>. Ela fica guardada só neste celular.</p></div>
   <p class="aviso">Na modalidade gratuita, o Google pode ler o que for dito. Não use para assunto reservado, e avise a outra pessoa.</p>
   <button id="comecar" class="cheio">Começar</button>
+  <button id="testar" class="segundo">Testar o som</button>
   <button id="apagar" class="liso">Apagar a chave</button>
   <p id="erroInicio" role="alert"></p>
-  <p class="peq">Versão 2. Ao tocar em Começar, deve soar um aviso curto.</p>
+  <p class="peq">Versão 3</p>
+</section>
+<section id="teste" class="folha" hidden>
+  <h1>Teste de som</h1>
+  <p>Não precisa falar. Espere os bipes e responda.</p>
+  <p id="passo" role="status"></p>
+  <div id="respostas" hidden><button id="ouvi" class="cheio">Ouvi</button><button id="naoOuvi" class="segundo">Não ouvi</button></div>
+  <p id="notas" class="peq"></p>
+  <button id="sairTeste" class="liso">Voltar</button>
 </section>
 <main id="conversa" hidden>
   <header><span id="fase" role="status"></span><button id="ajustes" class="liso">Ajustes</button></header>
@@ -31,5 +40,5 @@
     <div><select id="lingua1" aria-label="Língua do botão direito"></select><button id="fala1" class="fala"><b></b><span></span></button></div>
   </div>
 </main>
-<script src="linguas.js?v=2"></script><script src="app.js?v=2"></script>
+<script src="linguas.js?v=3"></script><script src="app.js?v=3"></script>
 </body></html>
