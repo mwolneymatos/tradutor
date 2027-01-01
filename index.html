@@ -1,13 +1,13 @@
 <!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; connect-src wss://generativelanguage.googleapis.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src blob:; manifest-src 'self'; connect-src wss://generativelanguage.googleapis.com; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer"><meta name="robots" content="noindex">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black"><meta name="apple-mobile-web-app-title" content="Tradutor">
 <meta name="theme-color" content="#101418"><title>Tradutor</title>
 <link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icone-180.png"><link rel="icon" href="icone-180.png">
-<link rel="stylesheet" href="estilo.css"></head>
+<link rel="stylesheet" href="estilo.css?v=2"></head>
 <body>
 <section id="inicio" class="folha">
   <h1>Tradutor</h1>
@@ -19,6 +19,7 @@
   <button id="comecar" class="cheio">Começar</button>
   <button id="apagar" class="liso">Apagar a chave</button>
   <p id="erroInicio" role="alert"></p>
+  <p class="peq">Versão 2. Ao tocar em Começar, deve soar um aviso curto.</p>
 </section>
 <main id="conversa" hidden>
   <header><span id="fase" role="status"></span><button id="ajustes" class="liso">Ajustes</button></header>
@@ -30,5 +31,5 @@
     <div><select id="lingua1" aria-label="Língua do botão direito"></select><button id="fala1" class="fala"><b></b><span></span></button></div>
   </div>
 </main>
-<script src="linguas.js"></script><script src="app.js"></script>
+<script src="linguas.js?v=2"></script><script src="app.js?v=2"></script>
 </body></html>

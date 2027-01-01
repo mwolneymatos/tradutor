@@ -10,7 +10,9 @@ const guarda = {
 };
 
 let chave = guarda.ler("chave", "");
-let ctx = null, moduloPronto = null, atual = null, tocando = [], ultima = null;
+let ctx = null, moduloPronto = null, atual = null, ultima = null;
+const caixa = new Audio();   // canal de música e vídeo: no iPhone, não se cala com a chave de silêncio
+let aoTerminar = null;
 const lingua = [guarda.ler("lingua0", "pt-BR"), guarda.ler("lingua1", "en")].map((c, i) => { const k = LINGUAS.findIndex((l) => l[0] === c); return k < 0 ? i : k; });
 if (lingua[0] === lingua[1]) { lingua[0] = 0; lingua[1] = 1; }
 
@@ -26,6 +28,7 @@ function deBase64(t) {
   return new Int16Array(b.buffer, 0, b.length >> 1);
 }
 // Passa o som do microfone (44,1 ou 48 mil amostras por segundo) para 16 mil, pela média de cada trecho.
+const SILENCIO = paraBase64(new Uint8Array(BLOCO * 2));
 class Redutor {
   constructor(taxa) { this.passo = taxa / TAXA_MIC; this.soma = 0; this.n = 0; this.pos = 0; }
   passar(e, sai) {
@@ -63,16 +66,33 @@ function inicio(erro = "") {
 
 // ---------- Som ----------
 function modoDeSom(tipo) { try { if (navigator.audioSession) navigator.audioSession.type = tipo; } catch { /* navegador sem esse ajuste */ } }
-function calar() { for (const f of tocando) { f.onended = null; try { f.stop(); } catch { /* já parou */ } } tocando = []; }
-function tocarTrecho(s, dados) {
-  const b = ctx.createBuffer(1, dados.length, TAXA_VOZ), c = b.getChannelData(0);
-  for (let i = 0; i < dados.length; i++) c[i] = dados[i] / 32768;
-  const f = ctx.createBufferSource();
-  f.buffer = b; f.connect(ctx.destination);
-  s.hora = Math.max(s.hora, ctx.currentTime + 0.05);
-  f.start(s.hora); s.hora += b.duration;
-  tocando.push(f); f.onended = () => { tocando = tocando.filter((x) => x !== f); };
+function calar() { aoTerminar = null; caixa.pause(); }
+function paraWav(a) {
+  const d = new DataView(new ArrayBuffer(44 + a.length * 2)), txt = (p, x) => [...x].forEach((c, i) => d.setUint8(p + i, c.charCodeAt(0)));
+  txt(0, "RIFF"); d.setUint32(4, 36 + a.length * 2, true); txt(8, "WAVEfmt "); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true);
+  d.setUint32(24, TAXA_VOZ, true); d.setUint32(28, TAXA_VOZ * 2, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true); txt(36, "data"); d.setUint32(40, a.length * 2, true);
+  for (let i = 0; i < a.length; i++) d.setInt16(44 + i * 2, a[i], true);
+  return new Blob([d], { type: "audio/wav" });
 }
+// Toca um trecho; "fim" é chamado quando ele acaba. A promessa falha se o navegador recusar o som.
+function tocar(a, fim) {
+  calar();
+  if (caixa.src) URL.revokeObjectURL(caixa.src);
+  caixa.src = URL.createObjectURL(paraWav(a)); aoTerminar = fim;
+  return caixa.play();
+}
+caixa.onended = () => { const f = aoTerminar; aoTerminar = null; f?.(); };
+caixa.onerror = () => { const f = aoTerminar; aoTerminar = null; f?.(); };
+// Onde cortar a voz que ainda está chegando: no ponto mais baixo da segunda metade, para não partir palavra.
+function pontoDeCorte(v) {
+  let melhor = v.length, menor = Infinity;
+  for (let i = v.length >> 1; i + 480 <= v.length; i += 240) {
+    let e = 0; for (let k = i; k < i + 480; k++) e += Math.abs(v[k]);
+    if (e < menor) { menor = e; melhor = i + 240; }
+  }
+  return melhor;
+}
+const plim = () => Int16Array.from({ length: 9600 }, (_, i) => 9000 * Math.exp(-(i % 4800) / 1500) * Math.sin(i * 2 * Math.PI * (i < 4800 ? 660 : 880) / TAXA_VOZ));
 // Guarda a voz recebida; silêncio além de 0,4 s não se guarda.
 function guardarVoz(s, a) {
   let som = false; const v = [];
@@ -81,7 +101,7 @@ function guardarVoz(s, a) {
     v.push(x);
   }
   for (const x of v) s.voz.push(x);
-  if (som) { s.houveSom = true; s.tSom = performance.now(); s.avisouFim = false; }
+  if (som) { s.houveSom = true; s.tSom = performance.now(); }
 }
 
 // ---------- Uma fala: microfone, serviço e tradução ----------
@@ -103,7 +123,7 @@ function falhar(s, t) { encerrar(s); recado(t); }
 async function comecarFala(lado) {
   encerrar(atual); calar(); recado(""); $("repetir").hidden = true;
   const s = atual = { lado, de: LINGUAS[lingua[lado]][0], para: LINGUAS[lingua[1 - lado]][0], original: "", traducao: "", fala: [], enviado: 0,
-    voz: [], tocado: 0, mudo: 0, hora: 0, tSom: 0, houveSom: false, solta: false, aceito: false, fimEnviado: false, recebeuTudo: false, avisouFim: false, morta: false };
+    voz: [], tocado: 0, mudo: 0, tSom: 0, houveSom: false, tocandoAgora: false, solta: false, aceito: false, silencio: 0, fimEnviado: false, recebeuTudo: false, morta: false };
   escrever(s); botao(lado, "abrindo"); fase("Espere...");
   if (!navigator.onLine) return falhar(s, "Sem internet. Confira o Wi-Fi ou os dados do celular.");
   try {
@@ -159,7 +179,7 @@ function receber(s, texto) {
   const c = m.serverContent; if (!c) return;
   s.original += c.inputTranscription?.text ?? ""; s.traducao += c.outputTranscription?.text ?? "";
   for (const p of c.modelTurn?.parts ?? []) if (p.inlineData?.data) guardarVoz(s, deBase64(p.inlineData.data));
-  if ((c.turnComplete || c.generationComplete) && s.fimEnviado) s.avisouFim = true;
+  if (c.outputTranscription?.text) s.tTexto = performance.now();
   escrever(s);
 }
 
@@ -170,8 +190,8 @@ function soltarFala() {
   s.solta = true;
   setTimeout(() => {                       // aproveita o fim da última palavra
     if (s.morta) return;
-    soltarMicrofone(s); modoDeSom("playback"); ctx.resume();
-    s.falaAcabou = true; botao(-1); fase("Traduzindo...");
+    soltarMicrofone(s); modoDeSom("playback");
+    s.falaAcabou = true; s.tSoltou = performance.now(); botao(-1); fase("Traduzindo...");
   }, 200);
 }
 
@@ -185,19 +205,33 @@ function andar(s) {
       const b = Int16Array.from(s.fala.slice(s.enviado, s.enviado + BLOCO)); s.enviado += b.length;
       s.ws.send(JSON.stringify({ realtimeInput: { audio: { data: paraBase64(new Uint8Array(b.buffer)), mimeType: "audio/pcm;rate=16000" } } }));
     }
-    if (s.falaAcabou && !s.fimEnviado) { s.ws.send('{"realtimeInput":{"audioStreamEnd":true}}'); s.fimEnviado = true; s.tFim = agora; }
+    // Depois da fala, manda silêncio no ritmo normal, para o serviço terminar a frase; só então avisa o fim.
+    if (s.falaAcabou && !s.fimEnviado) {
+      s.tSilencio ??= agora;
+      for (; s.silencio * 100 <= agora - s.tSilencio; s.silencio++) s.ws.send(JSON.stringify({ realtimeInput: { audio: { data: SILENCIO, mimeType: "audio/pcm;rate=16000" } } }));
+    }
+    const calado = agora - Math.max(s.tSilencio ?? agora, s.tSom, s.tTexto ?? 0);
+    if (s.falaAcabou && !s.fimEnviado && (calado > 2500 || agora - s.tSilencio > 60000)) { s.ws.send('{"realtimeInput":{"audioStreamEnd":true}}'); s.fimEnviado = true; s.tFim = agora; }
   }
   if (s.fimEnviado && !s.recebeuTudo) {
-    const espera = s.houveSom ? (s.avisouFim ? 800 : 3000) : 12000;
-    if (agora - Math.max(s.tFim, s.tSom) > espera || agora - s.tFim > 90000) {
+    const espera = s.houveSom ? 2500 : 10000;
+    if (agora - Math.max(s.tFim, s.tSom, s.tTexto ?? 0) > espera || agora - s.tFim > 90000) {
       if (!s.houveSom) return falhar(s, "Não ouvi nenhuma fala. Fale mais perto do celular e tente de novo.");
       s.recebeuTudo = true;
     }
   }
   if (!s.falaAcabou) return;
-  const falta = s.voz.length - s.tocado;   // a voz só toca depois de solto o botão
-  if (falta && (s.recebeuTudo || falta >= (s.tocado ? 2400 : 7200))) { tocarTrecho(s, s.voz.slice(s.tocado)); s.tocado = s.voz.length; fase("Falando..."); }
-  if (s.recebeuTudo && s.tocado === s.voz.length && ctx.currentTime >= s.hora) { ultima = s.voz; encerrar(s); fase(""); $("repetir").hidden = false; }
+  const falta = s.voz.length - s.tocado, parou = s.recebeuTudo || agora - s.tSom > 600;   // a voz só toca depois de solto o botão
+  if (falta && !s.tocandoAgora && (parou || falta >= (s.tocado ? 12000 : 28800))) {
+    const v = s.voz.slice(s.tocado), n = parou ? v.length : pontoDeCorte(v);
+    s.tocado += n; s.tocandoAgora = true; fase("Falando...");
+    tocar(v.slice(0, n), () => { s.tocandoAgora = false; }).catch((e) => { if (!s.morta && e.name !== "AbortError") { s.semSom = true; s.tocandoAgora = false; } });
+  }
+  if (!falta && !s.tocandoAgora && !s.recebeuTudo) fase("Traduzindo...");
+  if (s.recebeuTudo && !falta && !s.tocandoAgora) {
+    ultima = s.voz; encerrar(s); fase(""); $("repetir").hidden = false;
+    if (s.semSom) recado("O iPhone não deixou a voz sair sozinha. Toque em Ouvir de novo.");
+  }
 }
 
 // ---------- Ligações da tela ----------
@@ -208,7 +242,8 @@ $("comecar").onclick = async () => {
   $("erroInicio").textContent = "";
   try {
     if (!ctx) { ctx = new (window.AudioContext || window.webkitAudioContext)(); moduloPronto = ctx.audioWorklet.addModule("gravador.js"); }
-    ctx.resume();
+    ctx.resume(); modoDeSom("playback");
+    await Promise.race([new Promise((r) => tocar(plim(), r).catch(r)), new Promise((r) => setTimeout(r, 1500))]);  // libera o som e mostra que ele sai
     modoDeSom("play-and-record");
     (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop());  // pede a licença já aqui
     await moduloPronto;
@@ -222,7 +257,7 @@ $("comecar").onclick = async () => {
 };
 $("apagar").onclick = () => { guarda.tirar("chave"); chave = ""; inicio("Chave apagada deste celular."); };
 $("ajustes").onclick = () => inicio();
-$("repetir").onclick = async () => { if (!ultima || atual) return; await ctx.resume(); calar(); tocarTrecho({ hora: 0 }, ultima); };
+$("repetir").onclick = async () => { if (!ultima || atual) return; recado(""); modoDeSom("playback"); try { await tocar(ultima, null); } catch (e) { if (e.name !== "AbortError") recado("O iPhone não deixou o som sair. Feche o Tradutor e abra de novo."); } };
 for (const i of [0, 1]) {
   const b = $("fala" + i);
   b.onpointerdown = (e) => { if (e.button || (atual && !atual.solta)) return; e.preventDefault(); b.setPointerCapture(e.pointerId); comecarFala(i); };
@@ -230,5 +265,5 @@ for (const i of [0, 1]) {
   b.oncontextmenu = (e) => e.preventDefault();
   $("lingua" + i).onchange = (e) => { encerrar(atual); calar(); ultima = null; lingua[i] = +e.target.value; guarda.por("lingua" + i, LINGUAS[lingua[i]][0]); desenharLinguas(); escrever({ original: "", traducao: "" }); $("repetir").hidden = true; recado(""); fase("Segure, fale e solte"); };
 }
-document.addEventListener("visibilitychange", () => { if (document.hidden) { encerrar(atual); calar(); fase(""); } });
+document.addEventListener("visibilitychange", () => { if (document.hidden) { encerrar(atual); calar(); fase("Segure, fale e solte"); } });
 desenharLinguas(); inicio();
