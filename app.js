@@ -112,12 +112,12 @@ function tocarNaCaixa(a, fim) {
 }
 caixa.onended = () => { const f = aoTerminar; aoTerminar = null; f?.(); };
 caixa.onerror = () => { const f = aoTerminar; aoTerminar = null; f?.(); };
-// Onde cortar a voz que ainda está chegando: no ponto mais baixo da segunda metade, para não partir palavra.
+// Onde cortar a voz que ainda está chegando: na pausa mais funda da segunda metade (0,15 s), para não partir palavra.
 function pontoDeCorte(v) {
   let melhor = v.length, menor = Infinity;
-  for (let i = v.length >> 1; i + 480 <= v.length; i += 240) {
-    let e = 0; for (let k = i; k < i + 480; k++) e += Math.abs(v[k]);
-    if (e < menor) { menor = e; melhor = i + 240; }
+  for (let i = v.length >> 1; i + 3600 <= v.length; i += 480) {
+    let e = 0; for (let k = i; k < i + 3600; k += 4) e += Math.abs(v[k]);
+    if (e < menor) { menor = e; melhor = i + 1800; }
   }
   return melhor;
 }
@@ -249,8 +249,8 @@ function andar(s) {
     }
   }
   if (!s.falaAcabou) return;
-  const falta = s.voz.length - s.tocado, parou = s.recebeuTudo || agora - s.tSom > 600;   // a voz só toca depois de solto o botão
-  if (falta && s.saidaPronta && !s.tocandoAgora && (parou || falta >= (s.tocado ? 12000 : 28800))) {
+  const falta = s.voz.length - s.tocado, parou = s.recebeuTudo || agora - Math.max(s.tSom, s.tSoltou) > 1200;   // junta a fala toda e toca de uma vez, sem emendas
+  if (falta && s.saidaPronta && !s.tocandoAgora && (parou || falta >= 8 * TAXA_VOZ)) {
     const v = s.voz.slice(s.tocado), n = parou ? v.length : pontoDeCorte(v);
     s.tocado += n; s.tocandoAgora = true; fase("Falando...");
     tocar(v.slice(0, n), () => { s.tocandoAgora = false; }).catch((e) => { if (!s.morta && e.name !== "AbortError") { s.semSom = true; s.tocandoAgora = false; } });
